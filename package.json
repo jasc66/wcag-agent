@@ -34,6 +34,9 @@
   "bin": {
     "wcag-agent": "bin/install.js"
   },
+  "scripts": {
+    "test": "node --test"
+  },
   "files": [
     "bin/",
     "agent/"

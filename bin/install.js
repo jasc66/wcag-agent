@@ -11,6 +11,16 @@ const AGENT_CONTENT = fs.readFileSync(
   'utf8'
 )
 
+// Copilot shares .github/copilot-instructions.md with the user's own rules, so the
+// agent lives between these markers and only that section is ever replaced or removed.
+const COPILOT_START = '<!-- wcag-agent:start -->'
+const COPILOT_END = '<!-- wcag-agent:end -->'
+// Versions up to 1.4.4 wrote no markers: they appended "\n\n---\n\n" + agent to the end
+// of the file (or wrote the agent alone). The agent's first line identifies that section.
+const AGENT_SIGNATURE = AGENT_CONTENT.split('\n')[0].slice(0, 60)
+const LEGACY_SEPARATOR = '\n\n---\n\n'
+const LEVEL_NOTE_PREFIX = '> **Conformance scope:**'
+
 const HEADERS = {
   'claude-global': `---
 name: accessibility-reviewer
@@ -127,6 +137,43 @@ const PLATFORMS = [
   },
 ]
 
+// Returns { start, end } of the agent's section in a Copilot instructions file, or null.
+function findCopilotSection(text) {
+  const start = text.indexOf(COPILOT_START)
+  if (start !== -1) {
+    const endIdx = text.indexOf(COPILOT_END, start)
+    const end = endIdx === -1 ? text.length : endIdx + COPILOT_END.length
+    return { start, end }
+  }
+  const sigIdx = text.indexOf(AGENT_SIGNATURE)
+  if (sigIdx === -1) return null
+  // Legacy install: the section starts at the optional level note, preceded by the
+  // separator the old installer added, and runs to the end of the file.
+  let start2 = sigIdx
+  const noteIdx = text.lastIndexOf(LEVEL_NOTE_PREFIX, sigIdx)
+  if (noteIdx !== -1 && text.slice(noteIdx, sigIdx).split('\n').filter(Boolean).length === 1) {
+    start2 = noteIdx
+  }
+  if (text.slice(0, start2).endsWith(LEGACY_SEPARATOR)) start2 -= LEGACY_SEPARATOR.length
+  return { start: start2, end: text.length }
+}
+
+// Removes the agent's section and returns what is left of the user's own text.
+function stripCopilotSection(text) {
+  const section = findCopilotSection(text)
+  if (!section) return text
+  const before = text.slice(0, section.start).trimEnd()
+  const after = text.slice(section.end).trim()
+  if (!before) return after ? after + '\n' : ''
+  return before + (after ? '\n\n' + after : '') + '\n'
+}
+
+function backup(targetPath) {
+  const backupPath = targetPath + '.bak'
+  fs.copyFileSync(targetPath, backupPath)
+  console.log('  Backed up existing file → ' + path.basename(backupPath))
+}
+
 function ensureDir(filePath) {
   const dir = path.dirname(filePath)
   if (!fs.existsSync(dir)) {
@@ -138,7 +185,9 @@ function isInstalled(platform) {
   const targetPath = platform.getPath()
   if (!fs.existsSync(targetPath)) return false
   try {
-    return fs.readFileSync(targetPath, 'utf8').includes('WCAG 2.2')
+    const text = fs.readFileSync(targetPath, 'utf8')
+    if (platform.id === 'copilot') return findCopilotSection(text) !== null
+    return text.includes('WCAG 2.2')
   } catch {
     return false
   }
@@ -152,23 +201,25 @@ function getLevelNote(level) {
   return ''
 }
 
-function install(platform, level) {
+function install(platform, level, options = {}) {
   const targetPath = platform.getPath()
   const levelNote = getLevelNote(level)
   const body = levelNote + AGENT_CONTENT
 
   let content
   if (platform.id === 'copilot') {
+    const section = COPILOT_START + '\n' + body.trimEnd() + '\n' + COPILOT_END + '\n'
     if (fs.existsSync(targetPath)) {
       const existing = fs.readFileSync(targetPath, 'utf8')
-      if (existing.includes('WCAG 2.2')) {
+      if (findCopilotSection(existing) && !options.replace) {
         console.log('\n  Already installed in ' + targetPath)
-        console.log('\n  Run again after removing the existing WCAG section to reinstall.\n')
+        console.log('\n  Run `npx wcag-agent --upgrade` to update it.\n')
         return
       }
-      content = existing.trimEnd() + '\n\n---\n\n' + body
+      const own = stripCopilotSection(existing).trimEnd()
+      content = own ? own + '\n\n' + section : section
     } else {
-      content = body
+      content = section
     }
   } else {
     content = HEADERS[platform.id] + body
@@ -176,11 +227,7 @@ function install(platform, level) {
 
   ensureDir(targetPath)
 
-  if (fs.existsSync(targetPath)) {
-    const backupPath = targetPath + '.bak'
-    fs.copyFileSync(targetPath, backupPath)
-    console.log('  Backed up existing file → ' + path.basename(backupPath))
-  }
+  if (fs.existsSync(targetPath)) backup(targetPath)
 
   fs.writeFileSync(targetPath, content, 'utf8')
 
@@ -193,17 +240,12 @@ function uninstallPlatform(platform) {
   try {
     if (platform.id === 'copilot') {
       const existing = fs.readFileSync(targetPath, 'utf8')
-      const marker = '\n\n---\n\n'
-      const idx = existing.indexOf(marker)
-      if (idx !== -1 && existing.slice(idx + marker.length).includes('WCAG 2.2')) {
-        const before = existing.slice(0, idx).trim()
-        if (before.length === 0) {
-          fs.unlinkSync(targetPath)
-        } else {
-          fs.writeFileSync(targetPath, before + '\n', 'utf8')
-        }
-      } else {
+      const rest = stripCopilotSection(existing)
+      backup(targetPath)
+      if (rest.trim().length === 0) {
         fs.unlinkSync(targetPath)
+      } else {
+        fs.writeFileSync(targetPath, rest, 'utf8')
       }
     } else {
       fs.unlinkSync(targetPath)
@@ -235,19 +277,7 @@ function upgrade(level) {
   }
 
   console.log('  Found ' + installed.length + ' installation(s). Updating...\n')
-  installed.forEach((p) => {
-    if (p.id === 'copilot') {
-      const targetPath = p.getPath()
-      const existing = fs.readFileSync(targetPath, 'utf8')
-      const marker = '\n\n---\n\n'
-      const idx = existing.indexOf(marker)
-      if (idx !== -1) {
-        const before = existing.slice(0, idx).trim()
-        fs.writeFileSync(targetPath, before.length > 0 ? before + '\n' : '', 'utf8')
-      }
-    }
-    install(p, level)
-  })
+  installed.forEach((p) => install(p, level, { replace: true }))
 
   console.log('  ✓ ' + installed.length + ' installation(s) updated to the latest version.\n')
 }
